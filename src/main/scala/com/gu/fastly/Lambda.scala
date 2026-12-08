@@ -22,13 +22,25 @@ import org.joda.time.DateTime
 
 import scala.collection.JavaConverters._
 
-class Lambda {
+class Lambda private[fastly] (
+    config: Config,
+    executePurge: Request => Response,
+    recordMetric: PutMetricDataRequest => Unit,
+    publishNotification: PublishRequest => Unit
+) {
 
-  private val config = Config.load()
-  private val httpClient = new OkHttpClient()
-
-  private val cloudWatchClient = AmazonCloudWatchClientBuilder.defaultClient
-  private val snsClient = AmazonSNSClientBuilder.defaultClient
+  def this() = this(
+    Config.load(), {
+      val httpClient = new OkHttpClient()
+      request => httpClient.newCall(request).execute()
+    }, {
+      val cloudWatchClient = AmazonCloudWatchClientBuilder.defaultClient
+      request => cloudWatchClient.putMetricData(request)
+    }, {
+      val snsClient = AmazonSNSClientBuilder.defaultClient
+      request => snsClient.publish(request)
+    }
+  )
 
   private def raiseAllThePurges(event: Event): Option[Decache] = {
     // For a given content type event purge all of the paths associated with it.
@@ -158,7 +170,7 @@ class Lambda {
               .withDataType("String")
               .withStringValue(decachedEvent.contentPath)
           )
-          snsClient.publish(publishRequest)
+          publishNotification(publishRequest)
         }
       } catch {
         case t: Throwable =>
@@ -230,7 +242,7 @@ class Lambda {
       case _    => requestBuilder
     }).build()
 
-    val response = httpClient.newCall(request).execute()
+    val response = executePurge(request)
     println(
       s"Sent $purgeType purge request for content with ID [$contentId], service with ID [$serviceId] and surrogate key [$surrogateKey]. Response from Fastly API: [${response.code}] [${response.body.string}]"
     )
@@ -289,7 +301,7 @@ class Lambda {
       .withMetricData(metric)
 
     try {
-      cloudWatchClient.putMetricData(putMetricDataRequest)
+      recordMetric(putMetricDataRequest)
     } catch {
       case t: Throwable =>
         println("Warning; cloudwatch metrics ping failed: " + t.getMessage)
